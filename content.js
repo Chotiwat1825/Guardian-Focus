@@ -136,6 +136,19 @@ window.addEventListener('message', (event) => {
                 settings: message.settings
             });
         } catch (err) { }
+    } else if (message.type === 'GuardianCheckpoint') {
+        try {
+            chrome.runtime.sendMessage({
+                action: "SET_CHECKPOINT",
+                checkpoint: message.checkpoint
+            });
+        } catch (err) { }
+    } else if (message.type === 'GuardianClearCheckpoint') {
+        try {
+            chrome.runtime.sendMessage({
+                action: "CLEAR_CHECKPOINT"
+            });
+        } catch (err) { }
     }
 });
 

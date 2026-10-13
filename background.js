@@ -125,6 +125,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         });
         sendResponse({ success: true });
     }
+
+    if (request.action === "SET_CHECKPOINT") {
+        chrome.storage.local.set({
+            readingActiveCheckpoint: request.checkpoint || null
+        });
+        sendResponse({ success: true });
+    }
+
+    if (request.action === "CLEAR_CHECKPOINT") {
+        chrome.storage.local.remove('readingActiveCheckpoint');
+        sendResponse({ success: true });
+    }
 });
 
 // เมื่อผู้ใช้สลับแท็บ
