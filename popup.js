@@ -10,11 +10,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const statusText = document.getElementById('statusText');
     const statusDot = document.getElementById('statusDot');
 
-    const DEFAULT_SITE = 'comed.edu.npu.ac.th';
+    const DEFAULT_SITE = 'reading-time.vercel.app';
     const LOCAL_SITE = 'localhost';
     const LOCAL_IP_SITE = '127.0.0.1';
 
     let currentDomain = '';
+    let currentUrlObj = null;
 
     chrome.storage.local.get(['isEnabled', 'allowedSites', 'isStrictMode', 'isBreakMode'], (data) => {
         const isEnabled = data.isEnabled ?? true;
@@ -25,7 +26,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
         strictModeToggle.checked = data.isStrictMode || false;
 
-        let allowedSites = data.allowedSites || [DEFAULT_SITE, LOCAL_SITE, LOCAL_IP_SITE];
+        let allowedSites = Array.isArray(data.allowedSites)
+            ? data.allowedSites
+            : [DEFAULT_SITE, LOCAL_SITE, LOCAL_IP_SITE];
+        if (!allowedSites.includes(DEFAULT_SITE)) {
+            allowedSites = [DEFAULT_SITE, ...allowedSites];
+            chrome.storage.local.set({ allowedSites });
+        }
         renderSiteList(allowedSites);
 
         // ดักจับการเปลี่ยนแปลงแบบ Real-time เวลาหน้าเว็บเปลี่ยนโหมด
@@ -38,20 +45,9 @@ document.addEventListener('DOMContentLoaded', () => {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
             if (tabs.length > 0 && tabs[0].url) {
                 try {
-                    const url = new URL(tabs[0].url);
-                    currentDomain = url.hostname;
-
-                    if (currentDomain === 'newtab' || url.protocol === 'chrome:' || url.protocol === 'edge:') {
-                        currentDomainLabel.textContent = "แท็บเปล่า (New Tab)";
-                        toggleAllowBtn.style.display = 'none';
-                        siteStatusText.textContent = "ละเว้นการตรวจสอบ 🟢";
-                        siteStatusBox.style.background = '#F3F4F6';
-                        siteStatusBox.style.borderColor = '#D1D5DB';
-                        siteStatusBox.style.color = '#6B7280';
-                    } else {
-                        currentDomainLabel.textContent = currentDomain;
-                        checkCurrentSiteStatus(currentDomain, allowedSites);
-                    }
+                    currentUrlObj = new URL(tabs[0].url);
+                    currentDomain = currentUrlObj.hostname;
+                    updateCurrentSiteUI(currentUrlObj, allowedSites);
                 } catch (e) {
                     currentDomainLabel.textContent = "หน้าของระบบ / Chrome";
                     toggleAllowBtn.style.display = 'none';
@@ -74,27 +70,46 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function checkCurrentSiteStatus(domain, allowedSites) {
-        if (allowedSites.includes(domain)) {
+    function updateCurrentSiteUI(urlObj, allowedSites) {
+        if (!urlObj) return;
+        const info = (typeof getSiteDisplayInfo === 'function')
+            ? getSiteDisplayInfo(urlObj, allowedSites)
+            : {
+                type: 'general',
+                domainLabel: currentDomain,
+                statusText: allowedSites.includes(currentDomain) ? "เว็บนี้ปลอดภัย (Allowed) ✅" : "เว็บนี้ถูกบล็อก ❌",
+                isAllowed: allowedSites.includes(currentDomain),
+                isLocked: false
+            };
+
+        currentDomainLabel.textContent = info.domainLabel;
+        siteStatusText.textContent = info.statusText;
+
+        if (info.isAllowed) {
             siteStatusBox.style.background = '#DEF7EC';
             siteStatusBox.style.borderColor = '#31C48D';
             siteStatusBox.style.color = '#03543F';
-            siteStatusText.textContent = "เว็บนี้ปลอดภัย (Allowed) ✅";
             siteStatusText.style.color = '#03543F';
-
-            toggleAllowBtn.textContent = "บล็อกเว็บนี้";
-            toggleAllowBtn.style.color = "var(--danger)";
-            toggleAllowBtn.style.border = "1px solid var(--danger)";
         } else {
             siteStatusBox.style.background = '#FDE8E8';
             siteStatusBox.style.borderColor = '#F98080';
             siteStatusBox.style.color = '#9B1C1C';
-            siteStatusText.textContent = "เว็บนี้ถูกบล็อก ❌";
             siteStatusText.style.color = '#9B1C1C';
+        }
 
-            toggleAllowBtn.textContent = "+ อนุญาตเว็บนี้";
-            toggleAllowBtn.style.color = "var(--success)";
-            toggleAllowBtn.style.border = "1px solid var(--success)";
+        if (info.isLocked) {
+            toggleAllowBtn.style.display = 'none';
+        } else {
+            toggleAllowBtn.style.display = 'inline-block';
+            if (info.isAllowed) {
+                toggleAllowBtn.textContent = "บล็อกเว็บนี้";
+                toggleAllowBtn.style.color = "var(--danger)";
+                toggleAllowBtn.style.border = "1px solid var(--danger)";
+            } else {
+                toggleAllowBtn.textContent = "+ อนุญาตเว็บนี้";
+                toggleAllowBtn.style.color = "var(--success)";
+                toggleAllowBtn.style.border = "1px solid var(--success)";
+            }
         }
     }
 
@@ -117,6 +132,11 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        if (typeof isFacebookHost === 'function' && isFacebookHost(currentDomain)) {
+            alert('สำหรับ Facebook ระบบจะบล็อกเฉพาะหน้า Feed และอนุญาตเนื้อหาย่อย (เช่น /reel/...) ให้อัตโนมัติแล้วครับ');
+            return;
+        }
+
         chrome.storage.local.get(['allowedSites'], (data) => {
             let allowedSites = data.allowedSites || [DEFAULT_SITE, LOCAL_SITE, LOCAL_IP_SITE];
 
@@ -127,7 +147,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             chrome.storage.local.set({ allowedSites: allowedSites });
-            checkCurrentSiteStatus(currentDomain, allowedSites);
+            updateCurrentSiteUI(currentUrlObj, allowedSites);
             renderSiteList(allowedSites);
         });
     });
@@ -138,8 +158,8 @@ document.addEventListener('DOMContentLoaded', () => {
             chrome.storage.local.set({ allowedSites: defaults });
             renderSiteList(defaults);
 
-            if (currentDomain !== 'newtab' && !currentDomain.includes('chrome')) {
-                checkCurrentSiteStatus(currentDomain, defaults);
+            if (currentUrlObj) {
+                updateCurrentSiteUI(currentUrlObj, defaults);
             }
         }
     });
@@ -183,8 +203,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 chrome.storage.local.set({ allowedSites: newSites });
                 renderSiteList(newSites);
 
-                if (currentDomain !== 'newtab' && !currentDomain.includes('chrome')) {
-                    checkCurrentSiteStatus(currentDomain, newSites);
+                if (currentUrlObj) {
+                    updateCurrentSiteUI(currentUrlObj, newSites);
                 }
             });
 

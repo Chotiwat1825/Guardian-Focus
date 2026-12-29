@@ -1,48 +1,109 @@
 // background.js
+importScripts('urlRules.js');
+
 let webAppTabIds = new Set();
+let webAppPorts = new Map();
+let isBrowserFocused = true;
+let cachedRptSubjects = [];
 
-// 🌟 อัปเดตและแจ้งเตือนสถานะเมื่อสลับแท็บหรือเปลี่ยน URL
+function broadcastToReadingTabs(message) {
+    const deliveredTabIds = new Set();
+
+    webAppPorts.forEach((port, tabId) => {
+        try {
+            port.postMessage(message);
+            deliveredTabIds.add(tabId);
+        } catch (e) {
+            webAppPorts.delete(tabId);
+        }
+    });
+
+    webAppTabIds.forEach(tabId => {
+        if (deliveredTabIds.has(tabId)) return;
+        chrome.tabs.sendMessage(tabId, message, () => {
+            if (chrome.runtime.lastError) {
+                // แท็บอาจจะปิดไปแล้ว สามารถละเว้น Error ได้
+            }
+        });
+    });
+}
+
+// 🌟 อัปเดตและแจ้งเตือนสถานะเมื่อสลับแท็บ, เปลี่ยน URL, หรือพับหน้าต่างเบราว์เซอร์
 function checkActiveTab() {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        if (tabs.length === 0) return;
-        const activeTab = tabs[0];
-        if (!activeTab.url) return;
+    chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+        const activeTab = (tabs && tabs.length > 0) ? tabs[0] : null;
 
-        chrome.storage.local.get(['isEnabled', 'allowedSites', 'isStrictMode', 'isBreakMode', 'isTimerRunning', 'isReadingMode'], (data) => {
+        chrome.storage.local.get([
+            'isEnabled',
+            'allowedSites',
+            'isStrictMode',
+            'isBreakMode',
+            'isTimerRunning',
+            'isReadingMode',
+            'specialRecordMode',
+            'activeStudyVideoId',
+            'trackWindowBlur'
+        ], (data) => {
             const isEnabled = data.isEnabled ?? true;
-            const isStrictMode = data.isStrictMode || false;
             const isBreakMode = data.isBreakMode || false;
             const isTimerRunning = data.isTimerRunning || false;
             const isReadingMode = data.isReadingMode ?? true;
-            const allowedSites = data.allowedSites || ['comed.edu.npu.ac.th', 'localhost', '127.0.0.1'];
-
-            // ตรวจสอบว่าโดเมนปัจจุบันเป็นโดเมนที่ไม่อนุญาตหรือไม่
-            let isViolation = false;
-            try {
-                const url = new URL(activeTab.url);
-                const currentDomain = url.hostname;
-
-                if (currentDomain && currentDomain !== 'newtab' && url.protocol !== 'chrome:' && url.protocol !== 'edge:') {
-                    isViolation = !allowedSites.includes(currentDomain);
-                }
-            } catch (e) {
-                // ข้าม URL ที่ไม่ถูกต้อง
-            }
+            const rawAllowedSites = Array.isArray(data.allowedSites)
+                ? data.allowedSites
+                : ['reading-time.vercel.app', 'localhost', '127.0.0.1'];
+            const allowedSites = rawAllowedSites.includes('reading-time.vercel.app')
+                ? rawAllowedSites
+                : ['reading-time.vercel.app', ...rawAllowedSites];
+            const specialRecordMode = Boolean(data.specialRecordMode);
+            const activeStudyVideoId = data.activeStudyVideoId || null;
+            const trackWindowBlur = data.trackWindowBlur !== false;
 
             // ระบบป้องกันต้องทำงานและจับเวลาอยู่ และไม่ได้อยู่ในโหมดพักเบรก
             const shouldEnforce = isEnabled && isTimerRunning && isReadingMode && !isBreakMode;
+
+            let isViolation = false;
+            let domain = '';
+            let path = '';
+            let reason = 'OK';
+            let title = activeTab ? (activeTab.title || '') : '';
+
+            if (specialRecordMode) {
+                if (!isBrowserFocused && trackWindowBlur) {
+                    isViolation = true;
+                    domain = 'external-app';
+                    path = '';
+                    reason = 'WINDOW_UNFOCUSED';
+                } else if (activeTab && activeTab.url) {
+                    const evalResult = evaluateSpecialFocusUrl(activeTab.url, activeStudyVideoId, allowedSites);
+                    isViolation = evalResult.isViolation;
+                    domain = evalResult.domain;
+                    path = evalResult.path;
+                    reason = evalResult.reason;
+                }
+            } else {
+                if (!activeTab || !activeTab.url) return;
+                // โหมดปกติ: ตรวจสอบผ่าน checkUrlViolation เดิม 100%
+                isViolation = checkUrlViolation(activeTab.url, allowedSites);
+                try {
+                    const u = new URL(activeTab.url);
+                    domain = u.hostname || '';
+                    path = u.pathname || '';
+                } catch (e) { }
+                reason = isViolation ? 'BLOCKED_SITE' : 'OK';
+            }
+
             const actualViolation = shouldEnforce && isViolation;
 
             // ส่งข้อมูลแจ้งเตือนไปยังแท็บเว็บจับเวลาทั้งหมดที่เปิดอยู่
-            webAppTabIds.forEach(tabId => {
-                chrome.tabs.sendMessage(tabId, {
-                    action: "EXTENSION_FOCUS_UPDATE",
-                    isViolation: actualViolation
-                }, () => {
-                    if (chrome.runtime.lastError) {
-                        // แท็บอาจจะปิดไปแล้ว สามารถละเว้น Error ได้
-                    }
-                });
+            broadcastToReadingTabs({
+                action: "EXTENSION_FOCUS_UPDATE",
+                isViolation: actualViolation,
+                domain,
+                path,
+                reason,
+                title,
+                windowFocused: isBrowserFocused,
+                specialRecordMode
             });
         });
     });
@@ -53,9 +114,18 @@ chrome.runtime.onConnect.addListener((port) => {
     if (port.name === "reading-time" && port.sender && port.sender.tab) {
         const tabId = port.sender.tab.id;
         webAppTabIds.add(tabId);
+        webAppPorts.set(tabId, port);
+
+        // ส่งรายชื่อวิชาที่แคชไว้ให้เว็บจับเวลาทันทีเมื่อเชื่อมต่อ
+        if (cachedRptSubjects.length > 0) {
+            try {
+                port.postMessage({ action: "RPT_TODOS_SYNC_UPDATE", subjects: cachedRptSubjects });
+            } catch (e) { }
+        }
 
         port.onDisconnect.addListener(() => {
             webAppTabIds.delete(tabId);
+            webAppPorts.delete(tabId);
             if (webAppTabIds.size === 0) {
                 // หากแท็บเว็บจับเวลาถูกปิดทั้งหมด ให้รีเซ็ตสถานะทันที ป้องกันการบล็อกค้าง
                 chrome.storage.local.set({
@@ -63,7 +133,9 @@ chrome.runtime.onConnect.addListener((port) => {
                     isReadingMode: false,
                     isBreakMode: false,
                     targetEndTime: null,
-                    warningSeconds: null
+                    warningSeconds: null,
+                    specialRecordMode: false,
+                    activeStudyVideoId: null
                 });
             }
         });
@@ -77,6 +149,52 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({ isEnabled: data.isEnabled ?? true });
         });
         return true; // ยอมรับการทำงานแบบ Async
+    }
+
+    if (request.action === "RPT_TELEMETRY_FORWARD" && request.payload) {
+        broadcastToReadingTabs({
+            action: "RPT_TELEMETRY_UPDATE",
+            payload: request.payload
+        });
+        sendResponse({ success: true });
+        return;
+    }
+
+    if (request.action === "RPT_TODOS_SYNC_FORWARD" && Array.isArray(request.subjects)) {
+        cachedRptSubjects = request.subjects;
+        chrome.storage.local.set({ cachedRptSubjects: request.subjects });
+        broadcastToReadingTabs({
+            action: "RPT_TODOS_SYNC_UPDATE",
+            subjects: request.subjects
+        });
+        sendResponse({ success: true });
+        return;
+    }
+
+    if (request.action === "GET_RPT_SUBJECTS") {
+        if (cachedRptSubjects.length > 0) {
+            sendResponse({ subjects: cachedRptSubjects });
+            return;
+        }
+        chrome.storage.local.get(['cachedRptSubjects'], (data) => {
+            sendResponse({ subjects: (data && Array.isArray(data.cachedRptSubjects)) ? data.cachedRptSubjects : [] });
+        });
+        return true;
+    }
+
+    if (request.action === "SET_DEEP_FOCUS_CONFIG") {
+        chrome.storage.local.set({
+            specialRecordMode: Boolean(request.specialRecordMode),
+            activeStudyVideoId: request.activeVideoId || null,
+            trackWindowBlur: request.trackWindowBlur !== false
+        }, () => {
+            checkActiveTab();
+        });
+        if (sender.tab) {
+            webAppTabIds.add(sender.tab.id);
+        }
+        sendResponse({ success: true });
+        return;
     }
 
     if (request.action === "SET_BREAK_MODE") {
@@ -139,14 +257,38 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 });
 
+// ตรวจจับเมื่อสลับหน้าต่างเบราว์เซอร์หรือพับจอไปแอปอื่นนอก Chrome
+if (chrome.windows && chrome.windows.onFocusChanged) {
+    chrome.windows.onFocusChanged.addListener((windowId) => {
+        isBrowserFocused = (windowId !== chrome.windows.WINDOW_ID_NONE);
+        checkActiveTab();
+    });
+}
+
 // เมื่อผู้ใช้สลับแท็บ
+chrome.storage.onChanged.addListener((changes, namespace) => {
+    if (namespace === 'local') {
+        checkActiveTab();
+    }
+});
+
 chrome.tabs.onActivated.addListener(() => {
     checkActiveTab();
 });
 
-// เมื่อโหลดหน้าเว็บเสร็จ
+// เมื่อโหลดหน้าเว็บเสร็จ หรือมีการเปลี่ยน URL (รวมถึง SPA Navigation เช่น Facebook / YouTube)
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status === 'complete') {
+    if (changeInfo.status === 'complete' || changeInfo.url) {
         checkActiveTab();
+        if (changeInfo.url) {
+            chrome.tabs.sendMessage(tabId, {
+                action: "URL_CHANGED",
+                url: changeInfo.url
+            }, () => {
+                if (chrome.runtime.lastError) {
+                    // ละเว้นหากแท็บไม่ได้โหลด content script
+                }
+            });
+        }
     }
 });
